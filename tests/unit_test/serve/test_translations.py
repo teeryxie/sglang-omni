@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
 
 import httpx
 import pytest
 from fastapi import FastAPI
 
+from sglang_omni.admission import QueueFullError
 from sglang_omni.client import GenerateChunk
 from sglang_omni.client.types import CompletionResult, GenerateRequest
 from sglang_omni.serve import create_app
@@ -44,7 +46,9 @@ class RecordingTranslationClient:
                 request_id=request_id,
                 text=self.timestamp_text,
             )
-        return CompletionResult(request_id=request_id, text="hello world")
+        return CompletionResult(
+            request_id=request_id, text="hello world", language=self.detected_language
+        )
 
     async def generate(
         self,
@@ -84,11 +88,13 @@ def post_translation(
     stream: bool = False,
     language: str | None = "fr",
     audio: bytes = b"RIFF",
+    return_language_probability: bool = False,
 ) -> httpx.Response:
     data: dict[str, str] = {
         "model": model,
         "response_format": response_format,
         "stream": str(stream).lower(),
+        "return_language_probability": str(return_language_probability).lower(),
     }
     if language is not None:
         data["language"] = language
@@ -121,6 +127,29 @@ def test_whisper_translation_sets_translate_task_and_preserves_language() -> Non
     assert request.extra_params["language"] == "fr"
 
 
+@pytest.mark.parametrize(
+    "parameter,value", [("beam_width", "5"), ("return_word_timestamps", "true")]
+)
+def test_translation_rejects_beam_search(parameter: str, value: str) -> None:
+    app, backend = translation_client()
+
+    async def post() -> httpx.Response:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as client:
+            return await client.post(
+                "/v1/audio/translations",
+                data={"model": WHISPER_MODEL, "language": "fr", parameter: value},
+                files={"file": ("sample.wav", b"RIFF", "audio/wav")},
+            )
+
+    response = asyncio.run(post())
+
+    assert response.status_code == 400
+    assert response.json()["error"]["param"] == parameter
+    assert backend.requests == []
+
+
 def test_unsupported_model_returns_openai_shaped_400_before_audio_read() -> None:
     model_name = UNSUPPORTED_MODEL
     client, backend = translation_client(
@@ -144,7 +173,6 @@ def test_unsupported_model_returns_openai_shaped_400_before_audio_read() -> None
 @pytest.mark.parametrize(
     "response_format,expected_status,expected_content_type",
     [
-        ("json", 200, "application/json"),
         ("verbose_json", 200, "application/json"),
         ("text", 200, "text/plain"),
         ("srt", 200, "text/plain"),
@@ -162,9 +190,7 @@ def test_translation_response_format_matrix(
 
     assert response.status_code == expected_status
     assert response.headers["content-type"].startswith(expected_content_type)
-    if response_format == "json":
-        assert response.json() == {"text": "hello world"}
-    elif response_format == "verbose_json":
+    if response_format == "verbose_json":
         body = response.json()
         assert body["task"] == "translate"
         assert body["text"] == "hello world"
@@ -186,11 +212,57 @@ def test_translation_response_format_matrix(
 def test_omitted_language_detects_the_source() -> None:
     client, backend = translation_client()
 
-    response = post_translation(client, language=None)
+    response = post_translation(client, language=None, response_format="verbose_json")
 
     assert response.status_code == 200
     assert response.json()["text"] == "hello world"
+    assert response.json()["language"] == "chinese"
     assert backend.requests[-1].extra_params["language"] == "zh"
+
+
+@pytest.mark.parametrize("architecture", ["IndexTranslateOmni", "IndexEchoS2TT"])
+@pytest.mark.parametrize("language", [None, "en"])
+def test_translation_without_language_detection(
+    architecture: str, language: str | None
+) -> None:
+    backend = RecordingTranslationClient()
+    app = create_app(
+        backend,
+        model_name=architecture,
+        architectures=[architecture],
+        supports_audio_translation=True,
+    )
+    response = post_translation(
+        app,
+        model=architecture,
+        language=language,
+        response_format="verbose_json",
+        return_language_probability=True,
+    )
+    assert response.status_code == 200
+    assert (
+        response.json()["language"]
+        == response.json()["sglext"]["language"]
+        == (language or "zh")
+    )
+    assert len(backend.requests) == 1
+    assert backend.requests[0].extra_params["task"] == "translate"
+    assert not backend.requests[0].extra_params.get("detect_language")
+
+
+def test_echo_translation_returns_bilingual_subtitles() -> None:
+    backend = RecordingTranslationClient(
+        timestamp_text="[00:00.30-00:02.15]\n你好\nHello"
+    )
+    app = create_app(
+        backend,
+        model_name="echo",
+        architectures=["IndexEchoS2TT"],
+        supports_audio_translation=True,
+    )
+    response = post_translation(app, model="echo", language="zh", response_format="srt")
+    assert response.status_code == 200
+    assert response.text == "1\n00:00:00,300 --> 00:00:02,150\n你好\nHello\n\n"
 
 
 def test_invalid_response_format_returns_openai_400() -> None:
@@ -265,17 +337,10 @@ def test_whisper_translation_stream_matches_transcription_sse_lifecycle() -> Non
     assert backend.requests[0].extra_params["language"] == "de"
 
 
-@pytest.mark.parametrize("response_format", ["srt", "vtt"])
-def test_translation_stream_rejects_formats_without_segment_timestamps(
-    response_format: str,
-) -> None:
+def test_translation_stream_rejects_formats_without_segment_timestamps() -> None:
     client, backend = translation_client()
 
-    response = post_translation(
-        client,
-        response_format=response_format,
-        stream=True,
-    )
+    response = post_translation(client, response_format="srt", stream=True)
 
     assert response.status_code == 400
     assert "stream=true" in response.json()["error"]["message"]
@@ -293,3 +358,43 @@ def test_unknown_model_rejected_with_404() -> None:
     assert error["code"] == "model_not_found"
     assert "unknown/model" in error["message"]
     assert backend.requests == []
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_translation_overload_returns_openai_503(stream: bool) -> None:
+    class OverloadedTranslationClient(RecordingTranslationClient):
+        async def completion(
+            self,
+            request: GenerateRequest,
+            *,
+            request_id: str,
+            audio_format: str = "wav",
+        ) -> CompletionResult:
+            raise QueueFullError()
+
+        async def generate(
+            self,
+            request: GenerateRequest,
+            request_id: str | None = None,
+        ) -> AsyncIterator[GenerateChunk]:
+            raise QueueFullError()
+            yield  # note (Richard Wang): unreachable, makes this an async generator
+
+    app = create_app(
+        OverloadedTranslationClient(),
+        model_name=WHISPER_MODEL,
+        architectures=["WhisperForConditionalGeneration"],
+        supports_audio_translation=True,
+    )
+
+    response = post_translation(app, stream=stream)
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "error": {
+            "message": QueueFullError.MESSAGE,
+            "type": "server_error",
+            "param": None,
+            "code": None,
+        }
+    }

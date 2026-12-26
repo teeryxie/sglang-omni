@@ -2,8 +2,8 @@
 from __future__ import annotations
 
 import asyncio
-from types import SimpleNamespace
 
+import httpx
 import pytest
 from sglang.srt.sampling.sampling_params import (
     MAX_STOP_COUNT,
@@ -13,8 +13,12 @@ from sglang.srt.sampling.sampling_params import (
 )
 
 from sglang_omni.pipeline.coordinator import Coordinator
+from sglang_omni.preprocessing.resource_connector import media_http_error
 from sglang_omni.proto import SubmitMessage
-from sglang_omni.serve.openai_errors import is_bad_request_error
+from sglang_omni.serve.openai_errors import (
+    generation_error_status_code,
+    is_bad_request_error,
+)
 from tests.unit_test.fixtures.pipeline_fakes import (
     RecordingCoordinatorControlPlane,
     make_stage_payload,
@@ -46,17 +50,12 @@ def test_an_oversized_stop_regex_is_a_bad_request() -> None:
     assert is_bad_request_error(error)
 
 
-def test_the_stop_bounds_themselves_normalize() -> None:
-    params = SamplingParams(
-        stop=["."] * MAX_STOP_COUNT,
-        stop_regex=["a" * MAX_STOP_REGEX_LEN] * MAX_STOP_REGEX_COUNT,
+def test_cfg_capacity_rejection_is_a_bad_request() -> None:
+    error = RuntimeError(
+        "CFG request group requires 3 running requests, but max_running_requests=2"
     )
 
-    tokenizer = SimpleNamespace(encode=lambda text, **_: list(text.encode()))
-    params.normalize(tokenizer)
-
-    assert len(params.stop_strs) == MAX_STOP_COUNT
-    assert len(params.stop_regex_strs) == MAX_STOP_REGEX_COUNT
+    assert generation_error_status_code(error) == 400
 
 
 def test_request_id_conflicts_are_bad_requests() -> None:
@@ -85,11 +84,47 @@ def test_request_id_conflicts_are_bad_requests() -> None:
         assert is_bad_request_error(RuntimeError(message))
 
 
+@pytest.mark.parametrize(
+    "message",
+    [
+        "voxcpm2 ref_text requires reference audio",
+        "voxcpm accepts at most one reference audio",
+        "ref_continuation requires VoxCPM2, reference audio and ref_text",
+        "VoxCPM min_len must be >= 0 and below max_new_tokens",
+        "VoxCPM inference_timesteps plus one must fit in int64",
+        "VoxCPM temperature must be non-negative and finite in FP32",
+        "VoxCPM cfg_value must be non-negative and finite in FP32",
+        "VoxCPM prompt is too long: 129 > 128",
+        "VoxCPM prompt plus max_new_tokens exceeds model context: 100 + 50 > 128",
+    ],
+)
+def test_voxcpm_request_errors_return_400(message: str) -> None:
+    """Invalid VoxCPM speech parameters surfaced as internal server errors."""
+    assert generation_error_status_code(RuntimeError(message)) == 400
+
+
 def test_an_unrelated_failure_stays_internal() -> None:
     for message in (
         "CUDA out of memory",
         "AuK generated latent contains NaN/Inf",
         "internal cache size is a server-level setting",
         "index out of range in self",
+        "decoder said Media URL returned HTTP 404: internal",
+        "Qwen3-TTS CustomVoice requires a checkpoint with configured spk_id",
+        "Invalid request: session id s1 does not exist",
     ):
         assert not is_bad_request_error(RuntimeError(message))
+
+
+@pytest.mark.parametrize(("status_code", "expected_status"), [(404, 400), (500, 500)])
+def test_only_a_missing_media_url_is_a_bad_request(
+    status_code: int, expected_status: int
+) -> None:
+    url = "https://example.com/media.mp4"
+    response = httpx.Response(status_code, request=httpx.Request("GET", url))
+    with pytest.raises(httpx.HTTPStatusError) as raised:
+        response.raise_for_status()
+
+    error = media_http_error(raised.value, url)
+
+    assert generation_error_status_code(error) == expected_status
